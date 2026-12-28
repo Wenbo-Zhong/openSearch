@@ -74,6 +74,15 @@ Frame::Frame() : wxFrame(nullptr, wxID_ANY, "openSearch") {
         top->Add(b, 0, wxLEFT | wxALIGN_CENTER_VERTICAL, small);
         return b;
     };
+#ifdef _WIN32
+    disks = button(L"全部磁盘");
+    disks->SetToolTip(L"连接后台索引服务，同时搜索所有已就绪的本地磁盘");
+    disks->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        Source source;
+        source.all_disks = true;
+        open(std::move(source));
+    });
+#endif
     browse = button(L"打开索引…");
     browse->SetToolTip(L"打开已有的 OSB 或 SQLite 索引快照");
     create = button(L"索引文件夹…");
@@ -138,7 +147,9 @@ Frame::Frame() : wxFrame(nullptr, wxID_ANY, "openSearch") {
     column->Add(bottom, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, FromDIP(12));
     pane->SetSizer(column);
     updateControls(false);
-    showMessage(L"开始搜索本地文件", L"选择“索引文件夹”建立实时索引，或打开已有索引。");
+    showMessage(L"开始搜索本地文件", disks
+        ? L"选择“全部磁盘”连接后台服务，也可以索引单个文件夹或打开已有索引。"
+        : L"选择“索引文件夹”建立实时索引，或打开已有索引。");
 
     browse->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { choose(false); });
     create->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { choose(true); });
@@ -230,6 +241,16 @@ void Frame::updateControls(bool loading) {
     clear->Enable(loaded && !entry->IsEmpty());
     browse->Enable(!loading);
     create->Enable(!loading);
+    if (disks) disks->Enable(!loading);
+}
+
+void Frame::updateLocation(const std::string& description) {
+    root = toWx(description);
+    if (all_disks)
+        location->SetLabelText(root.empty() ? wxString(L"全部磁盘   正在等待索引") : L"全部磁盘   " + root);
+    else
+        location->SetLabelText((live ? L"实时   " : L"快照   ") + root);
+    location->SetToolTip(location->GetLabelText());
 }
 
 void Frame::showMessage(const wxString& title, const wxString& detail) {
@@ -243,7 +264,8 @@ void Frame::showMessage(const wxString& title, const wxString& detail) {
 }
 
 void Frame::open(Source source) {
-    live = !source.root.empty();
+    all_disks = source.all_disks;
+    live = all_disks || !source.root.empty();
     const auto file = source.database.filename().u8string();
     // Start mapping/building before laying out the progress view. The worker
     // only posts events, so the switch is complete before it can update us.
@@ -260,8 +282,11 @@ void Frame::open(Source source) {
     results->reset();
     status->SetLabelText(L"正在准备索引…");
     hint->SetLabelText({});
-    showMessage(live ? L"正在同步文件夹…" : L"正在打开索引…",
-                wxString::FromUTF8(reinterpret_cast<const char*>(file.c_str())));
+    if (all_disks)
+        showMessage(L"正在连接后台索引服务…", L"已就绪的磁盘会自动加入搜索范围。");
+    else
+        showMessage(live ? L"正在同步文件夹…" : L"正在打开索引…",
+                    wxString::FromUTF8(reinterpret_cast<const char*>(file.c_str())));
 }
 
 void Frame::submit(bool refresh) {
@@ -317,10 +342,8 @@ void Frame::receive(Reply& r) {
     switch (r.kind) {
         case Reply::opened:
             loaded = true;
-            root = text(r.text);
-            results->setRoot(root);
-            location->SetLabelText((live ? L"实时   " : L"快照   ") + root);
-            location->SetToolTip(root);
+            updateLocation(r.text);
+            results->setRoot(all_disks ? wxString{} : root);
             updateControls(false);
             updateHint();
             entry->SetFocus();
@@ -340,7 +363,9 @@ void Frame::receive(Reply& r) {
             selectedRow = -1;
             selectedPath.clear();
             searching = false;
-            watch_error = toWx(r.text);
+            if (all_disks) {
+                if (root != toWx(r.text)) updateLocation(r.text);
+            } else watch_error = toWx(r.text);
             status->SetLabelText(number(r.result.total) + wxString::Format(L" 个结果     %.2f ms", r.micros / 1000.));
             updateHint();
             if (r.result.total) {
@@ -355,7 +380,10 @@ void Frame::receive(Reply& r) {
                 }
             } else {
                 results->reset();
-                showMessage(L"没有匹配的文件或文件夹", L"尝试缩短关键词或切换到“全部类型”。");
+                if (all_disks && root.empty())
+                    showMessage(L"尚无就绪的磁盘", L"请检查本地磁盘连接。后台服务建库完成后会自动刷新。");
+                else
+                    showMessage(L"没有匹配的文件或文件夹", L"尝试缩短关键词或切换到“全部类型”。");
             }
             resume = {};
             break;
@@ -379,7 +407,13 @@ void Frame::receive(Reply& r) {
             updateControls(false);
             status->SetLabelText(loaded ? L"查询失败" : L"打开失败");
             results->reset();
-            showMessage(loaded ? L"无法完成查询" : L"无法打开索引", toWx(r.text));
+            if (all_disks && !loaded)
+                showMessage(L"无法连接后台索引服务",
+                    L"请确认已安装并启动 openSearch 服务，然后点击“全部磁盘”重试。也可以选择“索引文件夹”。\n" +
+                    toWx(r.text));
+            else
+                showMessage(loaded ? L"无法完成查询" : L"无法打开索引",
+                    toWx(r.text) + (all_disks ? L"\n可修改搜索条件或点击“全部磁盘”重新连接。" : L""));
             break;
     }
 }

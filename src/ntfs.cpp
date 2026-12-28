@@ -7,6 +7,7 @@
 #include <chrono>
 #include <thread>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -16,6 +17,7 @@ namespace {
 constexpr unsigned directory = 0x10, reparse = 0x400;
 constexpr unsigned create = 0x100, remove = 0x200, old_name = 0x1000,
                    new_name = 0x2000, hard_link = 0x10000, close_record = 0x80000000u;
+constexpr unsigned known_reasons=0x80ffff77u, reparse_change=0x00100000u;
 std::string component(const std::string& parent, const std::string& name) {
     if (name.empty() || name=="." || name==".." || name.find_first_of("\\/:")!=std::string::npos ||
         name.find('\0')!=std::string::npos) throw std::runtime_error("Invalid NTFS component");
@@ -70,8 +72,7 @@ public:
         ++batch.journal_records;
         if (full) return;
         // Documented V2 data/named data, metadata, namespace and close flags.
-        constexpr unsigned known=0x80ffff77u;
-        if (!e.ref || !e.parent || !e.reason || (e.reason & ~known) ||
+        if (!e.ref || !e.parent || !e.reason || (e.reason & ~known_reasons) ||
             !validation::valid_utf8(e.name) || e.name=="." || e.name==".." ||
             e.name.find_first_of("\\/:")!=std::string::npos)
             return rescan("unknown_record");
@@ -96,7 +97,7 @@ public:
                   (e.reason&remove) ? EventKind::removed : EventKind::modified;
         add(path,kind);
         if (full) return;
-        if ((e.attributes & reparse) || (e.reason & 0x00100000u))
+        if ((e.attributes & reparse) || (e.reason & reparse_change))
             return rescan("reparse_change");
         if (e.attributes & directory) scope("directory");
         auto [it,first]=files.try_emplace(e.ref);
@@ -167,6 +168,196 @@ public:
     }
 };
 
+// A failed point-update proof does not necessarily invalidate the journal.
+// Only on a whole volume, recheck the exact original USN interval, then
+// optionally take one bounded continuation for a rename split at its end.
+// Group by affected directory instead of retaining every name.
+// Never use a journal name to open anything: Plan follows verified entries
+// from the root, and checks the old and new parents before publishing.
+class VolumeReplay {
+    NtfsSource& source;
+    const Lookup& lookup;
+    const Id root;
+    struct Trace {
+        bool moving=false, resolve=false, deleted=false, aliases=false;
+    };
+    std::unordered_map<Id,Trace> files;
+    std::unordered_map<Id,std::string> parents;
+    std::unordered_set<Id> discovered;
+    std::unordered_set<std::string> folders, subtrees;
+    const char* failure=nullptr;
+    static constexpr std::size_t max_files=262144, max_folders=32768;
+
+    bool fail(const char* reason) {
+        if (!failure) failure=reason;
+        return false;
+    }
+    static const char* id_failure(NtfsIdPaths::Status status) {
+        switch (status) {
+        case NtfsIdPaths::missing: return "id_missing";
+        case NtfsIdPaths::denied: return "id_denied";
+        case NtfsIdPaths::sharing: return "id_sharing";
+        case NtfsIdPaths::pending: return "id_pending";
+        case NtfsIdPaths::links: return "id_links";
+        case NtfsIdPaths::reparse: return "id_reparse";
+        case NtfsIdPaths::mismatch: return "id_mismatch";
+        case NtfsIdPaths::path_error: return "id_path";
+        default: return "id_unavailable";
+        }
+    }
+    void cover(const std::string& path,bool subtree=false) {
+        const auto end=path.rfind('\\');
+        folders.emplace(end==path.npos ? "" : path.substr(0,end));
+        if (subtree) subtrees.insert(path);
+        if (folders.size()+subtrees.size()>max_folders) fail("folder_limit");
+    }
+    void accept(const UsnEntry& e) {
+        if (!e.ref || !e.parent || !e.reason || (e.reason&~known_reasons) ||
+            !validation::valid_utf8(e.name) || e.name=="." || e.name==".." ||
+            e.name.find_first_of("\\/:")!=e.name.npos || e.ref==root) {
+            fail("record"); return;
+        }
+        auto p=parents.find(e.parent);
+        if (p==parents.end()) {
+            auto names=lookup(e.parent);
+            if (names.size()>1) {fail("parent"); return;}
+            if (!names.empty()) p=parents.emplace(e.parent,std::move(names[0])).first;
+        }
+        const bool from=e.reason&old_name, to=e.reason&new_name;
+        if ((e.attributes&directory) && (e.reason&(create|new_name)) &&
+            (p!=parents.end() || discovered.contains(e.parent))) {
+            if (discovered.size()>=max_folders) {fail("folder_limit"); return;}
+            discovered.insert(e.ref);
+        }
+        auto it=files.find(e.ref);
+        if (it==files.end()) {
+            auto old=lookup(e.ref);
+            // A new directory not yet in the old generation is discovered
+            // recursively via its creation/rename in the closest known parent.
+            // Unindexed subtrees (including the service store) stay excluded.
+            if (old.empty() && p==parents.end() && !(e.reason&hard_link)) return;
+            if (files.size()>=max_files) {fail("file_limit"); return;}
+            it=files.try_emplace(e.ref).first;
+            for (const auto& path:old) cover(path);
+            it->second.aliases=old.size()>1;
+        }
+        auto& trace=it->second;
+        if (p!=parents.end()) {
+            folders.insert(p->second);
+            if ((e.attributes&directory) && (e.reason&(create|new_name|reparse_change)))
+                subtrees.insert(component(p->second,e.name));
+        } else if ((to || (e.reason&create)) && !discovered.contains(e.parent)) {
+            trace.resolve=true;
+        }
+        if ((e.reason&hard_link) || (from && to) || (trace.aliases && (from || to)))
+            trace.resolve=true;
+        if (from) trace.moving=true;
+        if (to) trace.moving=false;
+        // A later, separate terminal FILE_DELETE for the same full reference
+        // can corroborate a vanished ID. A delete hint by itself cannot.
+        trace.deleted=(e.reason&(remove|close_record))==(remove|close_record) &&
+                      !(e.reason&(create|old_name|new_name|hard_link|reparse_change)) &&
+                      p!=parents.end() && !(e.attributes&(directory|reparse));
+        if (folders.size()+subtrees.size()>max_folders) fail("folder_limit");
+    }
+    static bool valid_path(std::string_view path) {
+        if (!validation::valid_utf8(path) || path.find_first_of("/:")!=path.npos) return false;
+        for (;;) {
+            auto end=path.find('\\');
+            auto name=path.substr(0,end);
+            if (name.empty() || name=="." || name=="..") return false;
+            if (end==path.npos) return true;
+            path.remove_prefix(end+1);
+        }
+    }
+public:
+    VolumeReplay(NtfsSource& io,const Lookup& get,Id root_id)
+        : source(io),lookup(get),root(root_id) { parents.emplace(root,""); }
+
+    const char* diagnostic() const { return failure ? failure : "io"; }
+
+    bool reconcile(Checkpoint saved,Batch& batch) {
+        auto end=batch.checkpoint.cursor;
+        Id seen=0, previous=0;
+        auto read_window=[&](Id cursor,Id limit) {
+            while (cursor<limit) {
+                auto next=source.read(saved.journal,cursor,[&](const UsnEntry& e) {
+                    if (failure || e.usn>=limit) return;
+                    if (e.usn<cursor || (seen && e.usn<=previous)) {fail("read_order"); return;}
+                    accept(e);
+                    previous=e.usn;
+                    ++seen;
+                });
+                if (failure) return false;
+                if (next<=cursor || (seen && previous>=next)) return fail("read_range");
+                cursor=next;
+            }
+            return true;
+        };
+        if (!read_window(saved.cursor,end)) return false;
+        if (seen!=batch.journal_records) return fail("read_count");
+        // Preserve only small, verified parent sets from the original window.
+        // They let a watcher process unrelated changes in the same batch
+        // during a mandatory audit. Synchronous callers still see rescan.
+        std::vector<std::string> hints;
+        bool moving=false, unresolved=false;
+        for (const auto& [id,trace]:files) {
+            moving|=trace.moving;
+            unresolved|=trace.resolve;
+            if (moving && unresolved) break;
+        }
+        if ((moving || unresolved) && folders.size()<=64)
+            hints.assign(folders.begin(),folders.end());
+        auto needs_audit=[&](const char* why) {
+            for (auto& parent:hints)
+                batch.events.emplace_back(std::move(parent),EventKind::list_directory);
+            return fail(why);
+        };
+        // The NEW or final DELETE may already have arrived while reading the
+        // original interval. Include *all* changes up to a fixed second cut,
+        // never just the matching FRN. Do not chase a busy writer or expose
+        // any extended cursor on rejection. NTFS USNs are byte offsets.
+        if (moving) {
+            const auto latest=source.query();
+            if (!gap(saved,latest).empty() || latest.next<end) return fail("read_gap");
+            if (latest.next>end && latest.next-end<=1024*1024) {
+                if (!read_window(end,latest.next)) return false;
+                end=latest.next;
+            }
+        }
+        unsigned resolutions=0;
+        for (auto& [id,trace]:files) {
+            if (!trace.moving && !trace.resolve) continue;
+            // A lone OLD can cross a batch boundary. Find its current name
+            // by ID or keep the original tree reconciliation. Do not turn
+            // an inaccessible file or an incomplete alias list into a delete.
+            if (++resolutions>512) return needs_audit("id_limit");
+            auto result=source.paths_by_id(id);
+            // Both the explicit delete and a confirmed missing ID are
+            // required. All old and reported parents still get enumerated.
+            if (trace.moving && trace.deleted && !trace.resolve &&
+                result.status==NtfsIdPaths::missing) continue;
+            if (result.status!=NtfsIdPaths::complete || result.names.empty())
+                return needs_audit(id_failure(result.status));
+            for (const auto& path:result.names) {
+                if (!valid_path(path)) return needs_audit("id_path");
+                cover(path,true);
+                if (failure) return false;
+            }
+        }
+        if (folders.empty()) return fail("no_parent");
+        batch.events.clear();
+        batch.events.reserve(folders.size()+subtrees.size());
+        for (auto& path:folders) batch.events.emplace_back(path,EventKind::list_directory);
+        for (auto& path:subtrees) batch.events.emplace_back(path,EventKind::rename_new);
+        batch.avoided_scan=std::move(batch.reason);
+        batch.reason="volume_branches";
+        batch.checkpoint.cursor=end;
+        batch.journal_records=seen;
+        return true;
+    }
+};
+
 class Ntfs final : public FileSystemBackend {
     std::string path;
     std::unique_ptr<NtfsSource> source;
@@ -174,6 +365,17 @@ class Ntfs final : public FileSystemBackend {
     std::unordered_map<std::string,Id> expected;
     Checkpoint paired_until{};
     CompletedMoves paired;
+
+    void discard_listings() {
+        // A full-volume walk sizes these maps for every directory. Keep
+        // only small allocations between refreshes on a long-lived service.
+        auto release=[](auto& map) {
+            if (map.bucket_count()>4096) std::remove_reference_t<decltype(map)>{}.swap(map);
+            else map.clear();
+        };
+        release(staged);
+        release(expected);
+    }
 
     std::vector<Entry> stable_list(std::string_view rel,Id ref) {
         // A stamp change invalidates all entries emitted during that attempt.
@@ -254,7 +456,12 @@ public:
         auto key=std::string(rel);
         auto check=[&](Entry e) {
             if (!e.ref) throw std::runtime_error("NTFS file reference unavailable");
-            if (e.directory) expected.insert_or_assign(component(key,e.name),e.ref);
+            if (e.directory) {
+                auto child=component(key,e.name);
+                // A staged directory was already listed against this exact
+                // identity. Only lazy reads need the extra parent edge.
+                if (!staged.contains(child)) expected.insert_or_assign(std::move(child),e.ref);
+            }
             emit(std::move(e));
         };
         auto it=staged.find(key);
@@ -272,12 +479,12 @@ public:
         catch (const std::runtime_error&) { return {}; }
     }
     void verify(Checkpoint cp) override {
+        discard_listings();
         auto why=gap(cp,source->query());
         if (!why.empty()) throw std::runtime_error("NTFS generation invalidated: "+why);
     }
     Batch begin(Checkpoint saved,const Lookup& lookup,bool force) override {
-        staged.clear();
-        expected.clear();
+        discard_listings();
         auto now=source->query();
         auto why=gap(saved,now);
         if (force || !why.empty()) return rebuild(now,force ? "requested" : why);
@@ -315,6 +522,24 @@ public:
             throw;
         }
         auto next_pairs=changes.finish();
+        const auto& why_full=batch.reason;
+        if (source->whole_volume() &&
+            (why_full=="unpaired_rename" || why_full=="ambiguous_rename" ||
+             why_full=="ambiguous_move" || why_full=="name_mismatch" ||
+             why_full=="hard_link" || why_full=="reparse_change" || why_full=="event_limit")) {
+            VolumeReplay replay(*source,lookup,now.root_ref);
+            bool narrowed=false;
+            try {
+                narrowed=replay.reconcile(saved,batch);
+            } catch (const std::runtime_error&) {
+                // The original full-scan plan is still intact. A concurrent
+                // journal rollover is checked below and forces a rebuild.
+            }
+            if (!narrowed) {
+                batch.reason.push_back('_');
+                batch.reason+=replay.diagnostic();
+            }
+        }
         auto after=source->query();
         auto reason=gap(saved,after);
         if (!reason.empty()) return rebuild(after,reason);

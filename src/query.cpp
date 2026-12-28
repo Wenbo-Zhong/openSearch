@@ -168,6 +168,14 @@ std::uint64_t size_bytes(View value) {
 
 } // namespace
 
+struct Query::Workspace::Data {
+#if OPENSEARCH_HAS_PCRE2
+    RegexWorkspace regex;
+#endif
+};
+Query::Workspace::Workspace() = default;
+Query::Workspace::~Workspace() = default;
+
 #if OPENSEARCH_HAS_PCRE2
 struct Query::Pattern {
     std::unique_ptr<pcre2_code,decltype(&pcre2_code_free)> code{nullptr,pcre2_code_free};
@@ -187,8 +195,7 @@ struct Query::Pattern {
                                               ": "+pattern_error(error));
     }
 
-    bool search(View name) const {
-        thread_local RegexWorkspace scratch;
+    bool search(View name, RegexWorkspace& scratch) const {
         const auto subject=reinterpret_cast<PCRE2_SPTR>(name.empty() ? "" : name.data());
         const auto rc=pcre2_match(code.get(),subject,name.size(),0,0,
                                   scratch.data.get(),scratch.context.get());
@@ -415,7 +422,13 @@ bool Query::matches_name(View folded_name,bool directory,std::uint64_t size) con
 }
 
 bool Query::matches_name(View folded_name,bool directory,std::uint64_t size,
-                         [[maybe_unused]] View name) const {
+                         View name) const {
+    Workspace scratch;
+    return matches_name(folded_name,directory,size,name,scratch);
+}
+
+bool Query::matches_name(View folded_name,bool directory,std::uint64_t size,
+                         [[maybe_unused]] View name, [[maybe_unused]] Workspace& scratch) const {
     for (std::size_t i = 0; i < path_start_; ++i) {
         const Term& t = terms_[i];
         bool hit = t.accepts(directory);
@@ -436,7 +449,8 @@ bool Query::matches_name(View folded_name,bool directory,std::uint64_t size,
                 break;
             case Field::regex:
 #if OPENSEARCH_HAS_PCRE2
-                hit = t.pattern->search(name);
+                if (!scratch.data) scratch.data=std::make_unique<Workspace::Data>();
+                hit = t.pattern->search(name,scratch.data->regex);
 #else
                 throw std::logic_error("regex: requires a build with PCRE2 support");
 #endif

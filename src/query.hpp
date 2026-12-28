@@ -19,9 +19,19 @@ std::uint64_t quad_mask(std::string_view folded_name) noexcept;
 
 class Query {
 public:
+    // Own one scratch object per scan worker. Never share it concurrently.
+    class Workspace {
+        friend class Query;
+        struct Data;
+        std::unique_ptr<Data> data;
+    public:
+        Workspace();
+        ~Workspace();
+    };
     // Use the indexed paths' separator. POSIX names may contain a literal backslash.
     explicit Query(std::string_view expression, char separator = '\\');
     [[nodiscard]] bool needs_path() const noexcept { return path_; }
+    [[nodiscard]] std::uint64_t required_quads() const noexcept { return quads_; }
     [[nodiscard]] bool candidate_block_entry(std::uint64_t value) const noexcept {
         return (value & quads_) == quads_;
     }
@@ -29,6 +39,8 @@ public:
     // Regex terms require the unmodified filename, including its accents.
     [[nodiscard]] bool matches_name(std::string_view key, bool directory, std::uint64_t size,
                                     std::string_view name) const;
+    [[nodiscard]] bool matches_name(std::string_view key, bool directory, std::uint64_t size,
+                                    std::string_view name, Workspace& scratch) const;
     [[nodiscard]] bool matches_path(std::string_view path, bool directory) const {
         return !path_ || check_paths(path,directory,path_start_);
     }

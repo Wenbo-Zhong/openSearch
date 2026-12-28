@@ -19,7 +19,8 @@ template<class T, class Less>
 class Blocks {
     using Row = std::vector<T>;
     static constexpr std::size_t capacity = 512;
-    static constexpr std::size_t initial = 448;
+    // Leave 32 slots of headroom for edits in each freshly restored page.
+    static constexpr std::size_t initial = capacity - 32;
     static constexpr std::size_t sparse = capacity / 4;
     static constexpr std::size_t merge_limit = capacity * 3 / 4;
 

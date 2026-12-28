@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <set>
@@ -44,6 +45,9 @@ struct Model {
     std::atomic<unsigned> lists=0;
     unsigned probes=0,reads=0;
     bool split=false,fail_list=false,lose_during_probe=false;
+    bool volume=false;
+    NtfsIdPaths resolved;
+    std::function<void()> after_read;
     std::string uncertain;
 
     Id identity(std::string_view path) const {
@@ -103,6 +107,8 @@ struct Model {
 struct Source final: NtfsSource {
     Model& d;
     explicit Source(Model& m):d(m){}
+    bool whole_volume() const noexcept override {return d.volume;}
+    NtfsIdPaths paths_by_id(Id) override {return d.resolved;}
     Journal query() override {return d.now;}
     void enumerate(const Accept& emit) override {
         for (auto& [path,entries]:d.tree)
@@ -116,6 +122,7 @@ struct Source final: NtfsSource {
             emit(d.journal.at((cursor-start)/step));
             cursor+=step;
         } while (!d.split && cursor<d.now.next);
+        if (auto after=std::exchange(d.after_read,{})) after();
         return cursor;
     }
     void list(std::string_view parent,Id expected,const EntrySink& emit) override {
@@ -137,6 +144,194 @@ struct Source final: NtfsSource {
         return {ProbeState::missing,{},mtime};
     }
 };
+
+void mixed_audit_batch() {
+    Model d;
+    d.volume=true;
+    d.resolved={NtfsIdPaths::denied};
+    const Checkpoint saved{d.now.volume,d.now.root_ref,d.now.journal,d.now.next};
+    auto backend=make_ntfs("model",std::make_unique<Source>(d));
+    auto lookup=[](Id ref)->std::vector<std::string> {
+        if (ref==11) return {"alpha"};
+        if (ref==12) return {"beta"};
+        if (ref==30) return {"alpha\\old"};
+        return {};
+    };
+    d.push(30,11,old_name,"old");
+    d.push(31,12,created,"live");
+    auto b=backend->begin(saved,lookup,false);
+    check(b.events.size()==3 && b.events.front().kind==EventKind::rescan &&
+          b.points.empty() && b.reason=="unpaired_rename_id_denied",
+          "Lost mandatory audit on unresolved rename");
+    std::set<std::string> hints;
+    for (auto& e:b.events) if (e.kind==EventKind::list_directory) hints.insert(e.relative);
+    check(hints==std::set<std::string>{"alpha","beta"},"Lost same-batch directory hints");
+    d.push(32,12,0x40000000u,"unknown");
+    auto unsafe=backend->begin(saved,lookup,false);
+    check(unsafe.events.size()==1 && unsafe.events.front().kind==EventKind::rescan,
+          "Retained hints from an invalid batch");
+}
+
+void exercise_volume(const char* filename) {
+    Temp tmp;
+    auto db=tmp.path/filename,root=tmp.path/"data";
+    fs::create_directory(root);
+    Model d;
+    d.volume=true;
+    auto open=[&]{return make_ntfs(utf8(root),std::make_unique<Source>(d));};
+    auto& a=d.tree.at("alpha");
+    auto& b=d.tree.at("beta");
+    a.push_back(file("old",30));
+    for (int i=0;i<20;++i) {
+        auto name="stable"+std::to_string(i);
+        d.tree.at("").push_back(dir(name,50+i));
+        d.tree[name].push_back(file("retained",100+i));
+    }
+    Id gen;
+    {
+        Engine index(db,open());
+        check(index.sync().full_scan,"Initial snapshot not recorded");
+        auto scoped=[&](unsigned scans,const char* why) {
+            auto u=index.sync();
+            check(!u.direct && !u.full_scan && u.scanned==scans &&
+                  u.avoided_scan==why && u.reason=="volume_branches","Unexpected volume scope");
+            d.verify(index);
+            index.validate();
+            return u;
+        };
+        auto full=[&](const char* why) {
+            auto u=index.sync();
+            if (!u.full_scan || u.scanned!=d.tree.size() || u.reason!=why || !u.avoided_scan.empty())
+                throw std::runtime_error(std::string("Expected full scan for ")+why+", got "+u.reason);
+            d.verify(index);
+        };
+        d.split=true;
+        d.push(30,11,old_name,"old");
+        d.push(30,12,new_name,"moved");
+        d.push(30,12,write_data,"moved");
+        d.push(30,12,new_close|write_data,"moved");
+        a.clear();
+        b.push_back(file("moved",30,999));
+        scoped(3,"unpaired_rename");
+        d.push(30,12,new_close,"moved");
+        scoped(2,"unpaired_rename");
+        d.push(30,12,old_name,"moved");
+        d.resolved={NtfsIdPaths::complete,{"alpha\\final"}};
+        b.clear();
+        a.push_back(file("final",30));
+        scoped(3,"unpaired_rename");
+        d.resolved={};
+        d.push(30,11,old_name,"final");
+        full("unpaired_rename_id_unavailable");
+        d.resolved={NtfsIdPaths::complete,{"..\\escape"}};
+        d.push(30,11,old_name,"final");
+        full("unpaired_rename_id_path");
+        d.resolved={NtfsIdPaths::missing};
+        d.push(30,11,old_name,"final");
+        full("unpaired_rename_id_missing"); // no terminal DELETE
+        d.push(30,11,old_name,"final");
+        d.push(30,11,deleted,"final");
+        full("unpaired_rename_id_missing"); // no CLOSE
+
+        // The OLD and NEW straddle a query boundary. A separate file
+        // appears between them and must be covered by the same checkpoint.
+        d.push(30,11,old_name,"final");
+        d.after_read=[&] {
+            d.tree.at("stable0").push_back(file("extra",202));
+            d.push(202,50,created,"extra");
+            a.clear();
+            b.push_back(file("boundary",30));
+            d.push(30,12,new_name,"boundary");
+        };
+        auto advanced=scoped(4,"unpaired_rename");
+        check(advanced.journal_records==3 && index.stats().checkpoint.cursor==d.now.next,
+              "Rename lookahead skipped an intervening change");
+        check(!index.sync().journal_records,"Committed continuation was replayed twice");
+
+        // A short-lived file can vanish before its name can be read by ID.
+        // Cross-check the final delete, including the reported parent.
+        d.push(30,12,old_name,"boundary");
+        d.after_read=[&] {
+            b.clear();
+            d.push(30,11,deleted|0x80000000u,"vanished");
+        };
+        check(scoped(3,"unpaired_rename").journal_records==2 &&
+              index.stats().checkpoint.cursor==d.now.next,"Missing terminal DELETE");
+
+        // Never infer removal on sharing failure, even with a DELETE hint.
+        d.resolved={NtfsIdPaths::sharing};
+        d.push(30,12,old_name,"gone");
+        d.push(30,12,deleted|0x80000000u,"gone");
+        a.push_back(file("final",30));
+        full("unpaired_rename_id_sharing");
+        d.resolved={NtfsIdPaths::missing};
+        d.push(30,11,old_name,"final");
+        d.push(30,11,hard_link,"final");
+        d.push(30,11,deleted|0x80000000u,"final");
+        full("hard_link_id_missing");
+
+        // A rejected continuation must not advance the original checkpoint.
+        d.push(30,11,old_name,"final");
+        const auto boundary=d.now.next;
+        d.after_read=[&] {
+            d.push(30,11,new_name,"final");
+            d.journal.back().usn-=step;
+        };
+        full("unpaired_rename_read_order");
+        check(index.stats().checkpoint.cursor==boundary,"Rejected USN lookahead was committed");
+        full("journal_order");
+
+        d.resolved={NtfsIdPaths::links};
+        b.push_back(file("alias",30));
+        d.push(30,11,hard_link,"final");
+        full("hard_link_id_links");
+        d.push(30,11,hard_link,"final");
+        d.resolved={NtfsIdPaths::complete,{"alpha\\final","beta\\alias"}};
+        scoped(3,"hard_link");
+        d.push(31,11,0x00100000,"link",0x400);
+        scoped(2,"reparse_change");
+        d.push(30,12,new_close,"alias");
+        d.push(30,12,0x08000000,"alias");
+        full("ambiguous_move_record");
+        d.push(37,11,write_data,"x");
+        d.push(37,11,write_data,"x");
+        d.journal.back().usn-=step;
+        full("journal_order");
+        d.push(38,11,new_close,"fresh");
+        a.push_back(file("fresh",38));
+        auto generation=index.stats().generation;
+        d.fail_list=true;
+        bool failed=false;
+        try {index.sync();} catch (const std::runtime_error&) {failed=true;}
+        check(failed && index.stats().generation==generation &&
+              !index.find("fresh",1).total,"Partial branch scan leaked");
+        d.fail_list=false;
+        scoped(2,"unpaired_rename");
+        d.resolved={};
+        d.push(40,12,created,"incoming",folder);
+        d.push(38,11,old_name,"fresh");
+        d.push(38,40,new_name,"child");
+        a.pop_back();
+        b.push_back(dir("incoming",40));
+        d.tree["beta\\incoming"].push_back(file("child",38));
+        scoped(4,"ambiguous_move");
+        d.split=false;
+        for (int i=0;i<65537;++i)
+            d.push(500+i,11,deleted,"gone"+std::to_string(i));
+        scoped(2,"event_limit");
+        gen=index.stats().generation;
+    }
+    d.durable(db,gen);
+    {
+        Engine index(db,open());
+        d.verify(index);
+        d.push(38,40,new_close,"child");
+        d.now.first=d.now.next;
+        auto u=index.sync();
+        check(u.full_scan && u.mode=="rebuild" && u.reason=="journal_truncated","Gap was narrowed");
+        d.verify(index);
+    }
+}
 
 void exercise(const char* filename) {
     Temp tmp;
@@ -407,8 +602,11 @@ void exercise(const char* filename) {
 } // namespace
 
 int main() try {
+    mixed_audit_batch();
     exercise("direct.db");
     exercise("direct.osb");
+    exercise_volume("volume.osb");
+    exercise_volume("volume.db");
     std::cout<<"Direct USN replay, fallback, rollback and persistence passed\n";
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';

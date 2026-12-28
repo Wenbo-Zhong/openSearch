@@ -9,6 +9,7 @@ struct Source {
     std::filesystem::path database;
     std::filesystem::path root; // Empty for an existing offline index.
     BackendKind backend = BackendKind::directory;
+    bool all_disks = false; // Windows service owns the engines and the live watchers.
 };
 struct Viewport {
     std::size_t top = 0;

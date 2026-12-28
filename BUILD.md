@@ -1,10 +1,12 @@
-# openSearch 0.6.2-dev
+# openSearch 0.7.2-dev
 
 本地文件名搜索引擎，提供可选 wxWidgets 桌面端、命令行、常驻查询服务和 C++ 接口。保留自研分块索引、NTFS MFT/USN、OSB 快照和 SQLite。无 Qt 依赖。
 
 **[GPL-3.0-or-later](NOTICE.md)** · [完整许可证](LICENSE) · [第三方声明](THIRD_PARTY.md)
 
 ## 使用桌面端
+
+Windows 的[后台索引服务](docs/service.md)单独构建为 `opensearch-service.exe`。管理员安装一次后，普通权限启动 `opensearch-gui.exe` 会自动连接就绪的服务，显式入口为 `opensearch-gui.exe --all`。服务自动识别本地固定盘和可移动盘。下文的单库用法仍然可用。
 
 Windows 桌面包解压后双击 `opensearch-gui.exe`。点击“索引文件夹”，先选文件夹，再选择位于该文件夹之外的 OSB 路径。可以复用同一文件夹的旧库。同步完成后会自动监听文件变化。点击“打开索引”则使用已有 OSB 或 SQLite 快照，不访问原文件夹做同步。每个数据库同时只能由一个进程打开。
 

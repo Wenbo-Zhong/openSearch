@@ -1,6 +1,6 @@
 # openSearch 桌面端与分页查询
 
-0.6.2-dev 采用 **wxWidgets（C++）**。Windows、macOS 和 Ubuntu 共用同一套窗口与控制器。自研核心 `opens_core` 保持独立，`opens_desktop` 只使用 C++ 标准库和核心接口，`opens_ui` 负责 wxWidgets 控件。命令行程序不需要 wxWidgets，桌面端不依赖 Qt。构建、参数、使用方法与快捷键见[构建说明](../BUILD.md)。
+0.7.2-dev 采用 **wxWidgets（C++）**。Windows、macOS 和 Ubuntu 共用同一套窗口与控制器。自研核心 `opens_core` 保持独立，`opens_desktop` 只使用 C++ 标准库和核心接口，`opens_ui` 负责 wxWidgets 控件。命令行程序不需要 wxWidgets，桌面端不依赖 Qt。构建、参数、使用方法与快捷键见[构建说明](../BUILD.md)。
 
 | 目标系统 | 实现 | 验证状态 |
 |---|---|---|
@@ -30,6 +30,8 @@ opens::Result read_page(const opens::Engine& e, std::stop_token token) {
 - `Engine::position(session, full_path, token)` 接受分页返回的完整 UTF-8 路径，逐层查找精确名称，再按有序块位置及位图累计命中数得到零基行号。路径缺失或不符合条件时返回空值。代次检查和取消规则与分页一致。
 
 ## 交互与刷新
+
+Windows 端的“全部磁盘”使用[索引服务](service.md)，结果按盘符分组，同一组按名称排序，目录列包含盘符。无参启动时检测到服务会自动连接。服务未安装或未运行时，仍可使用本地单库模式。多磁盘模式使用独立通知连接，界面显示的查询耗时包含管道往返和状态摘要。
 
 传入索引路径时，[启动入口](../src/desktop/main.cpp)先让工作线程打开索引，再显示窗口。两步可以重叠，界面仍在主线程处理回复。直接启动空窗口和点击“打开索引”的路径保持原样。[首屏交错测试](benchmarks.md)分别测量带参数启动和窗口已就绪后打开快照，避免把两个起点的耗时混用。
 

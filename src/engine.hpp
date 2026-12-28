@@ -6,6 +6,9 @@
 #include <span>
 
 namespace opens {
+// A directory's list permission controls visibility of its child names.
+// A search may invoke this concurrently on several workers.
+using DirectoryFilter = std::function<bool(std::string_view)>;
 struct Startup {
     Id inspect_us=0, decode_us=0, link_us=0, order_us=0;
     Id ref_us=0, child_us=0, blocks_us=0;
@@ -32,6 +35,8 @@ struct Update {
     Id enumerated = 0, journal_records = 0;
     std::string mode, reason;
     Id direct=0;
+    bool full_scan=false;
+    std::string avoided_scan;
 };
 struct RowInfo {
     Id size;
@@ -63,8 +68,14 @@ public:
 };
 
 class Engine {
+    friend class Watch;
     struct Impl;
     std::unique_ptr<Impl> p;
+    // Only a running watcher can schedule and drain these repairs. Explicit
+    // sync/refresh calls retain their synchronous completion contract.
+    Update watch_update(std::span<const Change> changes);
+    bool audit_pending() const;
+    Update audit(std::stop_token stop);
 public:
     explicit Engine(std::filesystem::path db, std::filesystem::path root = {},
                     BackendKind kind = BackendKind::directory);
@@ -74,7 +85,8 @@ public:
     Stats stats() const;
     Result find(std::string_view expression, std::size_t limit) const;
     // Cancellation throws SearchCancelled without publishing partial results.
-    SearchSession search(std::string_view expression, std::stop_token stop = {}) const;
+    SearchSession search(std::string_view expression, std::stop_token stop = {},
+                         const DirectoryFilter& visible = {}) const;
     // Zero-based offset. StaleSearch requires a new search, even for an empty page.
     Result page(const SearchSession& session, std::size_t offset, std::size_t limit,
                 std::stop_token stop = {}) const;

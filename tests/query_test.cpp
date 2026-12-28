@@ -180,9 +180,12 @@ void test_regex() {
     std::vector<std::thread> workers;
     for (int i=0;i<4;++i) {
         workers.emplace_back([&] {
+            opens::Query::Workspace scratch;
             for (int j=0;j<500;++j) {
                 if (!shared.matches_name("图2.图",false,0,"图2.图") ||
-                    shared.matches_name("图0.图",false,0,"图0.图")) ok=false;
+                    shared.matches_name("图0.图",false,0,"图0.图") ||
+                    !shared.matches_name("图2.图",false,0,"图2.图",scratch) ||
+                    shared.matches_name("图0.图",false,0,"图0.图",scratch)) ok=false;
             }
         });
     }

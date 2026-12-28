@@ -120,6 +120,48 @@ NtfsIo::NtfsIo(const std::string& root) {
 }
 NtfsIo::~NtfsIo() = default;
 
+NtfsIdPaths NtfsIo::paths_by_id(Id ref) const {
+    // Use the already pinned volume, never a user-supplied pathname. A
+    // successful open alone does not prove there are no other link names.
+    FILE_ID_DESCRIPTOR key{};
+    key.dwSize=sizeof(key);
+    key.Type=FileIdType;
+    key.FileId.QuadPart=static_cast<LONGLONG>(ref);
+    const auto raw=OpenFileById(impl_->volume.get(),&key,FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+        FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT);
+    if (raw==INVALID_HANDLE_VALUE) {
+        switch (GetLastError()) {
+        case ERROR_FILE_NOT_FOUND: return {NtfsIdPaths::missing};
+        case ERROR_ACCESS_DENIED: return {NtfsIdPaths::denied};
+        case ERROR_SHARING_VIOLATION: return {NtfsIdPaths::sharing};
+        case ERROR_DELETE_PENDING: return {NtfsIdPaths::pending};
+        default: return {};
+        }
+    }
+    Handle file(raw,CloseHandle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(raw,&info)) return {};
+    if (((Id(info.nFileIndexHigh)<<32)|info.nFileIndexLow)!=ref) return {NtfsIdPaths::mismatch};
+    if (info.nNumberOfLinks!=1) return {NtfsIdPaths::links};
+    if (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) return {NtfsIdPaths::reparse};
+    const auto& device=impl_->identity.device;
+    std::wstring path(512,L'\0');
+    for (;;) {
+        DWORD n=GetFinalPathNameByHandleW(raw,path.data(),DWORD(path.size()),VOLUME_NAME_GUID);
+        if (!n || n>32768) return {NtfsIdPaths::path_error};
+        if (n<path.size()) {path.resize(n);break;}
+        path.resize(n+1);
+    }
+    if (!path.starts_with(device) || path.size()<=device.size()+1 || path[device.size()]!=L'\\')
+        return {NtfsIdPaths::path_error};
+    FILE_STANDARD_INFO final{};
+    if (!GetFileInformationByHandleEx(raw,FileStandardInfo,&final,sizeof(final))) return {};
+    if (final.DeletePending) return {NtfsIdPaths::pending};
+    if (final.NumberOfLinks!=1) return {NtfsIdPaths::links};
+    return {NtfsIdPaths::complete,{utf8(std::wstring_view(path).substr(device.size()+1))}};
+}
+
 Journal NtfsIo::query() const {
     const auto& id = impl_->identity;
     if (identify(impl_->path) != id)

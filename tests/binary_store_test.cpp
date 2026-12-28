@@ -187,5 +187,25 @@ int main() {
     rows={{1,2,0,1,true,"x"},{2,1,0,1,true,"y"}};
     { BinaryStore db(path); db.replace(root,4,2,source,a); }
     reject([&]{Engine offline(file);});
+    // Populate all four link stripes and exercise the high-ID fallback on a
+    // paged snapshot. Child records precede their directories on disk.
+    rows.clear();
+    const Id parents[]{1,17,33,49,big};
+    for (Id i=0;i<17000;++i)
+        rows.push_back({i+100,parents[i%5],i,0,false,"file-"+std::to_string(i),i+9});
+    for (auto id:parents) rows.push_back({id,0,0,1,true,"dir-"+std::to_string(id),id});
+    { BinaryStore db(path); db.replace(root,5,rows.size(),source,a); }
+    {
+        Engine offline(file);
+        offline.validate();
+        assert(offline.stats().folders==5 && offline.stats().records==rows.size());
+        assert(offline.find("file:",1).total==17000);
+    }
+    Id gen=6;
+    for (Id missing:{Id(2),big+1}) {
+        rows.front().parent=missing;
+        { BinaryStore db(path); db.replace(root,gen++,rows.size(),source,a); }
+        reject([&]{Engine offline(file);});
+    }
     std::cout<<"OSB snapshots, overlay, compaction, torn writes and corruption passed\n";
 }

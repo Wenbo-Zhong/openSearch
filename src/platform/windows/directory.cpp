@@ -53,17 +53,28 @@ std::wstring canonical_path(const fs::path& path) {
     if (out.starts_with(L"\\\\?\\")) out.erase(0, 4);
     return out;
 }
-} // namespace
-std::string database_path(const fs::path& db, const std::string& root) {
+fs::path canonical_database(const fs::path& db, bool create) {
     auto path = fs::absolute(db).lexically_normal();
     check(path.has_filename(), "Expected database filename");
     if (!fs::exists(path)) {
-        check(!root.empty(), "Database does not exist");
+        check(create, "Database does not exist");
         path = fs::path(canonical_path(path.parent_path())) / path.filename();
     } else {
         check(fs::is_regular_file(path), "Invalid database");
         path = canonical_path(path);
     }
+    return path;
+}
+} // namespace
+std::string volume_store_path(const fs::path& db, const std::string& excluded_parent) {
+    const auto path = canonical_database(db, true);
+    check(!excluded_parent.empty() && utf8(path.parent_path().native()) == excluded_parent &&
+          path.filename().native().find(L':') == std::wstring::npos &&
+          path.extension() == L".osb", "Expected an OSB in the excluded index directory");
+    return utf8(path.native());
+}
+std::string database_path(const fs::path& db, const std::string& root) {
+    const auto path = canonical_database(db, !root.empty());
     if (!root.empty()) {
         auto prefix = wide(root);
         if (prefix.back() != L'\\') prefix += L'\\';
@@ -154,7 +165,11 @@ public:
         auto ok = GetOverlappedResult(dir.get(),&io,&n,TRUE);
         auto error = GetLastError();
         armed = false;
-        if (!ok && error != ERROR_NOTIFY_ENUM_DIR) win_error("Change feed",error);
+        // The thread that armed the first overlapped request may have exited
+        // after mounting the volume. Treat cancellation like a lost buffer:
+        // rearm on the watcher, then reconcile from the journal or the tree.
+        if (!ok && error!=ERROR_NOTIFY_ENUM_DIR && error!=ERROR_OPERATION_ABORTED)
+            win_error("Change feed",error);
         return ok ? n : 0;
     }
     bool read(std::vector<Change>& changes) {

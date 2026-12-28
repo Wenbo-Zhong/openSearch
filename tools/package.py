@@ -28,12 +28,14 @@ def sources():
     yield from NOTICES
     yield from (
         "CMakeLists.txt", "third_party/CMakeLists.txt", "third_party/pcre2-10.50.tar.gz",
-        "third_party/efsw-1.7.5.tar.gz", "bench/restore_probe.cpp",
+        "third_party/efsw-1.7.5.tar.gz", "bench/restore_probe.cpp", "bench/volume_replay.cpp",
         "tests/integration.py", "tests/posix_test.py", "tests/ntfs_live.py",
         "tests/features.py", "tools/package.py", "tools/build-wx.ps1", "tests/gui_windows.py",
         "bench/desktop_fixture.cpp", "bench/desktop_probe.cpp", "bench/desktop_run.py", "docs/ui.md",
         "bench/refresh_probe.cpp", "bench/scroll_probe.cpp", "bench/refresh_run.py",
         "bench/startup_probe.cpp", "bench/startup_run.py", "tests/startup_windows.py",
+        "bench/multi_bench.cpp", "bench/service_run.py", "tests/service_gui.py",
+        "tools/install-service.ps1", "docs/service.md",
         "src/desktop/CMakeLists.txt", "src/desktop/desktop.rc",
         "README.md", "docs/query.md", "docs/posix.md", "docs/benchmarks.md",
     )
@@ -54,11 +56,11 @@ def run(*args):
     subprocess.run(args, check=True, cwd=ROOT)
 
 
-def package(desktop):
+def package(desktop, output=None):
     if sys.platform != "win32":
         raise SystemExit("The win64 distribution is built on Windows.")
-    out = ROOT / ("build-desktop" if desktop else "build-gpl") / "packages"
-    out.mkdir(parents=True, exist_ok=True)
+    out = output.resolve() if output else ROOT / ("build-desktop" if desktop else "build-gpl") / "packages"
+    out.mkdir(parents=True, exist_ok=output is None)
     if desktop:
         digest = hashlib.sha256((ROOT / WX_ARCHIVE).read_bytes()).hexdigest()
         if digest != "374190ddb662baaa8dfd186bff75b9d484641f307f9b8da72872cf50f5a4a433":
@@ -86,12 +88,14 @@ def package(desktop):
         run("cmake", "--build", build, "--parallel", "8")
         run("ctest", "--test-dir", build, "--output-on-failure", "-j", "4")
         exe = build / "opensearch.exe"
-        programs = [exe] + ([build / "opensearch-gui.exe"] if desktop else [])
+        programs = [exe, build / "opensearch-service.exe"] + ([build / "opensearch-gui.exe"] if desktop else [])
         run(exe, "--version")
         with zipfile.ZipFile(binary, "x", compression=zipfile.ZIP_DEFLATED) as archive:
             for program in programs:
                 add(archive, program.name, program)
             for member in NOTICES:
+                add(archive, member, source / member)
+            for member in ("tools/install-service.ps1", "docs/service.md"):
                 add(archive, member, source / member)
             add(archive, src.name, src)
         manifest = stage / "SHA256SUMS.txt"
@@ -105,4 +109,6 @@ def package(desktop):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--desktop", action="store_true")
-    package(parser.parse_args().desktop)
+    parser.add_argument("--output", type=Path, help="Write into a new directory, preserving prior builds")
+    args = parser.parse_args()
+    package(args.desktop, args.output)

@@ -1,6 +1,6 @@
 # openSearch
 
-**0.6.2-dev** · [GPL-3.0-or-later](NOTICE.md) · [构建与使用](BUILD.md) · [查询语法](docs/query.md) · [桌面端与分页 API](docs/ui.md)
+**0.7.2-dev** · [GPL-3.0-or-later](NOTICE.md) · [构建与使用](BUILD.md) · [查询语法](docs/query.md) · [桌面端与分页 API](docs/ui.md)
 
 openSearch 是用 C++20 编写的本地文件名搜索工具。它在内存中维护分块索引，可以保存快照、跟踪文件变化，并在输入关键词时异步更新结果。你可以使用 wxWidgets 桌面端，也可以单独构建命令行和搜索核心。
 
@@ -27,6 +27,8 @@ ctest --test-dir build --output-on-failure
 在 Linux 或 macOS 上用 `./build/opensearch` 执行相同命令，路径使用正斜杠。
 
 ## 桌面端
+
+Windows 可选[后台索引服务](docs/service.md)。安装后普通用户打开桌面端即可查询已就绪的本地盘，也可以点击“全部磁盘”。每个卷有独立的快照和变更监听。结果按盘符分组，组内按名称排列。服务未安装时仍能打开单目录索引和离线快照。
 
 按[桌面构建说明](BUILD.md#可选桌面构建)安装 wxWidgets 并开启 `OPENSEARCH_GUI`。在窗口点击“索引文件夹”，选择目录，再在目录外选择一个新的 `.osb` 文件。首次同步后自动监听变化。“打开索引”可查询已保存的离线快照。
 

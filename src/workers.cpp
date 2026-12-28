@@ -36,7 +36,10 @@ class Pool {
     }
 public:
     Pool() {
-        auto n = std::clamp(std::thread::hardware_concurrency(),1u,6u);
+        // Two mounted volumes can decode or link six lanes apiece. Keep
+        // each request's fan-out unchanged, but avoid serializing the two
+        // recovery passes behind a single volume's jobs on larger machines.
+        auto n = std::clamp(std::thread::hardware_concurrency(),1u,12u);
         try {
             for (unsigned i=1; i<n; ++i) threads.emplace_back([this]{run();});
         } catch (...) { shutdown(); throw; }

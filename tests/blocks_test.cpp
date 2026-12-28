@@ -52,7 +52,7 @@ void boundaries() {
     check(!x.erase(0) && !x.position(0));
     x.build({0, 2});
     check(!x.position(-1) && !x.position(1) && !x.position(3));
-    for (int n : {1, 127, 128, 448, 449, 511, 512, 513, 896, 897, 24575, 0}) {
+    for (int n : {1, 127, 128, 448, 449, 479, 480, 481, 511, 512, 513, 896, 897, 960, 961, 24575, 0}) {
         std::vector<int> values(n);
         std::iota(values.rbegin(), values.rend(), 0);
         const std::set<int> ref(values.begin(), values.end());

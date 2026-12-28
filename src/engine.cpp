@@ -25,6 +25,10 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define OPEN_SEARCH_AVX2 1
+#endif
 
 namespace opens {
 namespace {
@@ -61,8 +65,8 @@ struct RefHash {
 struct Dir {
     Record* self;
     PointerTable<Record,std::string_view,name_of> children;
-    std::size_t expected = 0;
-    unsigned mark = 0;
+    // Child count, then bulk offset. Reused by verify_tree after the workers join.
+    std::size_t scratch = 0;
 };
 struct State {
     std::array<detail::RecordPool,BinaryStore::lanes> pools;
@@ -70,7 +74,10 @@ struct State {
     Record root;
     Checkpoint checkpoint{};
     RefIndex<Record,reference_of,RefHash> refs;
-    std::unordered_map<Id,Dir> dirs{{0, {&root, {}}}};
+    // Only the single writer adds/removes directories. Child-link workers
+    // read stable map nodes and allocate their own independent child slots.
+    std::pmr::unsynchronized_pool_resource directory_nodes;
+    std::pmr::unordered_map<Id,Dir> dirs{{{0, {&root, {}}}},&directory_nodes};
     Blocks<NameSlot,Less> names{Less{}};
     Id generation = 0, next = 1, bytes = 0;
 
@@ -115,8 +122,8 @@ struct State {
         auto job=[&] {
             auto k=next_job.fetch_add(1,std::memory_order_relaxed);
             if (!k) {
-                for (auto parent:parents) ++dirs.at(parent).expected;
-                for (auto& [id,d]:dirs) d.children.reserve(d.expected+d.expected/64);
+                for (auto parent:parents) ++dirs.at(parent).scratch;
+                for (auto& [id,d]:dirs) d.children.reserve(d.scratch+d.scratch/64);
                 for (std::size_t i=0;i<items.size();++i) link_child(items[i].record,parents[i]);
             } else if (k==1) {
                 // Growth headroom prevents the first live insert from
@@ -145,18 +152,19 @@ struct State {
     void verify_tree() {
         // Each entry has one checked parent. Checking directory chains suffices
         // to prove reachability, without looking up every filename a second time.
-        dirs.at(0).mark=2;
+        for (auto& [id,d]:dirs) d.scratch=0;
+        dirs.at(0).scratch=2;
         for (auto& [id,d] : dirs) {
-            if (d.mark==2) continue;
+            if (d.scratch==2) continue;
             auto* cur=&d;
-            while (!cur->mark) {
-                cur->mark=1;
+            while (!cur->scratch) {
+                cur->scratch=1;
                 cur=&dirs.at(cur->self->parent->id());
             }
-            check(cur->mark==2,"Directory cycle");
+            check(cur->scratch==2,"Directory cycle");
             cur=&d;
-            while (cur->mark==1) {
-                cur->mark=2;
+            while (cur->scratch==1) {
+                cur->scratch=2;
                 cur=&dirs.at(cur->self->parent->id());
             }
         }
@@ -168,11 +176,12 @@ struct State {
         const auto started=tick_us();
         auto count=db.reserve_count();
         std::vector<NameSlot> items(count);
-        struct Edge {Id parent,ref;};
-        auto edges=std::make_unique_for_overwrite<Edge[]>(count);
+        // Only parent IDs are needed while records are being decoded. Reuse
+        // each record's immutable FRN instead of keeping a second copy.
+        auto edges=std::make_unique_for_overwrite<Id[]>(count);
         struct alignas(64) Lane {
             std::string scratch;
-            Id bytes=0, next=1;
+            Id bytes=0, next=1, max_parent=0;
             std::size_t referenced=0, rows=0;
             std::vector<Record*> folders;
         };
@@ -182,18 +191,41 @@ struct State {
             fold_record(row.name,lane.scratch);
             auto* r=Record::create(pools[k],row.id,row.size,row.mtime,row.ref,row.directory,
                                   row.name,lane.scratch,trigram_mask(lane.scratch));
-            if (row.directory) lane.folders.push_back(r);
+            if (row.directory) {
+                lane.folders.push_back(r);
+                if (row.id<=count) lane.max_parent=std::max(lane.max_parent,row.id);
+            }
             lane.next=std::max(lane.next,row.id+1);
             lane.bytes+=r->bytes();
             lane.referenced+=row.ref!=0;
             ++lane.rows;
             items.at(i)=NameSlot(r);
-            edges[i]={row.parent,row.ref};
+            edges[i]=row.parent;
         });
-        std::size_t referenced=0, live=0;
+        std::size_t referenced=0, live=0, folders=1;
+        Id max_id=0;
         for (auto& lane:lanes) {
-            for (auto* r:lane.folders)
-                check(dirs.emplace(r->id(),Dir{r,{}}).second,"Duplicate folder ID");
+            folders+=lane.folders.size();
+            max_id=std::max(max_id,lane.max_parent);
+        }
+        dirs.reserve(folders);
+        // Local IDs are usually dense. Never allocate a table based on an
+        // untrusted high ID: look up sparse parents via the regular map.
+        std::vector<Dir*> parents(max_id+1);
+        parents[0]=&dirs.at(0);
+        std::array<std::vector<Dir*>,4> sparse;
+        // Keep neighbouring IDs on one worker to avoid false sharing when
+        // adjacent directories have their counts and hash slots written.
+        constexpr unsigned group=16;
+        const unsigned stripes=count>=16384 ? 4 : 1;
+        auto owner=[&](Id id){return (id/group)&(stripes-1);};
+        for (auto& lane:lanes) {
+            for (auto* r:lane.folders) {
+                auto [it,ok]=dirs.emplace(r->id(),Dir{r,{}});
+                check(ok,"Duplicate folder ID");
+                if (r->id()<parents.size()) parents[r->id()]=&it->second;
+                else sparse[owner(r->id())].push_back(&it->second);
+            }
             bytes+=lane.bytes;
             next=std::max(next,lane.next);
             referenced+=lane.referenced;
@@ -212,7 +244,11 @@ struct State {
         times.decode_us=decoded-started;
         // Each directory has exactly one owner. Other tasks read only the
         // immutable fields and do not touch the parent pointer being wired.
-        const unsigned stripes=live>=16384 ? 4 : 1;
+        auto parent_of=[&](Id id)->Dir& {
+            if (id>=parents.size()) return dirs.at(id);
+            check(parents[id],"Missing parent");
+            return *parents[id];
+        };
         std::array<Id,4> child_times{};
         bool ordered=false;
         std::atomic<unsigned> jobs{0};
@@ -222,31 +258,36 @@ struct State {
             if (k==0) {
                 refs.reserve(referenced+referenced/64);
                 for (std::size_t i=0;i<live;++i) {
-                    if (i+32<live) refs.prefetch(edges[i+32].ref);
-                    if (edges[i].ref) refs.insert(items[i].record,edges[i].ref);
+                    if (i+32<live) refs.prefetch(items[i+32]->ref);
+                    if (items[i]->ref) refs.insert(items[i].record);
                 }
                 times.ref_us=tick_us()-begin;
             } else if (k==1) {
                 ordered=names.try_restore(items);
                 times.blocks_us=tick_us()-begin;
             } else {
-                auto own=[&](Id p){return (p&(stripes-1))==k-2;};
+                auto own=[&](Id p){return owner(p)==k-2;};
                 for (std::size_t i=0;i<live;++i)
-                    if (auto p=edges[i].parent;own(p)) ++dirs.at(p).expected;
+                    if (auto p=edges[i];own(p)) ++parent_of(p).scratch;
                 std::size_t total=0;
-                for (auto& [id,d]:dirs) if (own(id)) {
-                    d.children.reserve(d.expected+d.expected/64);
-                    d.expected=total;
+                auto prepare=[&](Dir& d) {
+                    d.children.reserve(d.scratch+d.scratch/64);
+                    d.scratch=total;
                     total+=d.children.slots_count();
+                };
+                for (std::size_t i=group*(k-2);i<parents.size();i+=group*stripes) {
+                    auto end=std::min(i+group,parents.size());
+                    for (auto j=i;j<end;++j) if (parents[j]) prepare(*parents[j]);
                 }
+                for (auto* dir:sparse[k-2]) prepare(*dir);
                 std::vector<unsigned char> tags(total);
                 for (std::size_t i=0;i<live;++i) {
-                    auto p=edges[i].parent;
+                    auto p=edges[i];
                     if (!own(p)) continue;
-                    auto& d=dirs.at(p);
+                    auto& d=parent_of(p);
                     auto* r=items[i].record;
                     r->parent=d.self;
-                    check(d.children.bulk_insert(r,tags.data()+d.expected),"Duplicate directory entry");
+                    check(d.children.bulk_insert(r,tags.data()+d.scratch),"Duplicate directory entry");
                 }
                 child_times[k-2]=tick_us()-begin;
             }
@@ -334,7 +375,10 @@ struct Plan {
         std::string rel;
         Id id;
         bool full;
+        Id ref=0;
     };
+    Id audit_root=0;
+    std::function<void(const Work&,const EntrySink&)> audit_read;
     std::deque<Work> queue;
     Plan(const State& state, FileSystemBackend& fs) : s(state), backend(fs), sep(fs.separator()), next(s.next) {}
 
@@ -430,15 +474,43 @@ struct Plan {
         counts.direct=checked.size();
         return Resolution::applied;
     }
-    void replay(const Batch& batch) {
+    bool replay(const Batch& batch, bool defer_tree=false) {
         counts.reason=batch.reason;
+        counts.avoided_scan=batch.avoided_scan;
         if (!batch.points.empty()) {
             const auto result=direct(batch);
-            if (result==Resolution::applied) return;
+            if (result==Resolution::applied) return true;
             counts.reason="probe_fallback";
-            if (result==Resolution::tree) return run(true,{});
+            if (result==Resolution::tree) {
+                counts.reason="probe_tree";
+                if (defer_tree) {
+                    std::unordered_set<std::string> parents;
+                    for (const auto& p:batch.points) {
+                        parents.insert(p.parent);
+                        if (parents.size()>64) return false;
+                    }
+                    std::vector<Change> hints;
+                    for (const auto& parent:parents) hints.emplace_back(parent,EventKind::list_directory);
+                    run(false,hints);
+                    return false;
+                }
+                run(true,{});
+                return true;
+            }
+        }
+        if (defer_tree && std::any_of(batch.events.begin(),batch.events.end(),[](const Change& c){
+            return c.kind==EventKind::rescan || c.kind==EventKind::overflow;
+        })) {
+            // A failed identity check only invalidates the coverage guarantee.
+            // Independently verified parents still give useful online updates.
+            std::vector<Change> local;
+            for (const auto& e:batch.events)
+                if (e.kind==EventKind::list_directory) local.push_back(e);
+            if (!local.empty()) run(false,local);
+            return false;
         }
         run(false,batch.events);
+        return true;
     }
 
     void scan(const Work& work) {
@@ -448,7 +520,8 @@ struct Plan {
         std::unordered_set<Record*> kept;
         if (old) kept.reserve(old->children.size());
         std::unordered_set<std::string> added;
-        backend.list(work.rel,[&](Entry e) {
+        auto visit=[&](Entry e) {
+            if (audit_root) check(e.ref!=0,"Missing NTFS audit identity");
             auto& name=e.name;
             check(!name.empty() && name!="." && name!=".." && name.find(sep)==std::string::npos &&
                   name.find('\0')==std::string::npos, "Invalid directory entry");
@@ -469,10 +542,12 @@ struct Plan {
             if (e.directory) {
                 auto rel = work.rel.empty() ? name : work.rel + sep + name;
                 bool full = work.full || !prev || descend.contains(rel);
-                if (full || branches.contains(rel)) queue.push_back({std::move(rel),id,full});
+                if (full || branches.contains(rel)) queue.push_back({std::move(rel),id,full,e.ref});
             }
             change({id,work.id,e.size,e.mtime,e.directory,std::move(name),e.ref},prev);
-        });
+        };
+        if (audit_root) audit_read(work,visit);
+        else backend.list(work.rel,visit);
         if (old)
             old->children.each([&](Record* rec){ if (!kept.contains(rec)) drop(rec); });
     }
@@ -480,6 +555,7 @@ struct Plan {
         for (auto& ch : changes) {
             if (ch.kind==EventKind::rescan || ch.kind==EventKind::overflow) full=true;
             auto name = ch.relative;
+            if (ch.kind==EventKind::list_directory && !name.empty()) branches.insert(name);
             if (ch.kind==EventKind::created || ch.kind==EventKind::rename_new) descend.insert(name);
             // Follow ancestors too, so a missing or renamed parent cannot leave
             // old descendants reachable. No input path is used to open a file.
@@ -490,7 +566,8 @@ struct Plan {
                 if (!branches.insert(name).second) break;
             }
         }
-        queue.push_back({"",0,full});
+        counts.full_scan=full;
+        queue.push_back({"",0,full,audit_root});
         while (!queue.empty()) {
             auto work = std::move(queue.front());
             queue.pop_front();
@@ -518,6 +595,7 @@ struct Plan {
 };
 
 void materialize(std::string& path, const std::string& root, const Record* rec, char sep) {
+    if (!rec->parent) { path = root; return; }
     std::size_t length = root.size();
     for (auto r=rec; r->parent; r=r->parent) length += 1 + r->length;
     if (root.back() == sep) --length;
@@ -542,6 +620,26 @@ struct MatchBlock {
 };
 struct EngineIdentity {};
 
+#ifdef OPEN_SEARCH_AVX2
+// Read only the signatures of each group of four sorted entries. Rejecting
+// a whole group never dereferences its records. The scalar match remains
+// authoritative for every candidate, including wildcard and Unicode terms.
+__attribute__((target("avx2")))
+std::uint64_t candidates64(const NameSlot* slots,std::uint64_t required) {
+    static_assert(sizeof(NameSlot)==16 && offsetof(NameSlot,signature)==8);
+    const auto mask=_mm256_set1_epi64x(std::bit_cast<long long>(required));
+    std::uint64_t bits=0;
+    for (int i=0;i<64;i+=4) {
+        auto a=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(slots+i));
+        auto b=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(slots+i+2));
+        auto sig=_mm256_permute4x64_epi64(_mm256_unpackhi_epi64(a,b),_MM_SHUFFLE(3,1,2,0));
+        auto hit=_mm256_cmpeq_epi64(_mm256_and_si256(sig,mask),mask);
+        bits|=std::uint64_t(_mm256_movemask_pd(_mm256_castsi256_pd(hit)))<<i;
+    }
+    return bits;
+}
+#endif
+
 // A query's owner keeps the shared generation lock through the join. Workers
 // only read records and accumulate per-range results. The caller merges ranges
 // in index order, independent of completion order.
@@ -560,26 +658,51 @@ struct Scan {
     std::size_t parts = 1;
     std::atomic<std::size_t> next{0};
     std::array<Part,max_parts> results{};
+    const DirectoryFilter* visible = nullptr;
 
-    template<bool paged>
+    template<bool paged, bool vector_filter=false>
     void work(std::span<MatchBlock> matches, const std::stop_token& stop) noexcept {
         auto k = next.fetch_add(1, std::memory_order_relaxed);
         auto& part = results[k];
         try {
             std::string path;
+            Query::Workspace scratch;
+            std::unordered_map<const Record*,bool> access;
             const auto blocks = state.names.block_count();
             const auto end = blocks*(k+1)/parts;
             for (std::size_t i=blocks*k/parts; i<end; ++i) {
                 auto row=state.names.block(i);
+#ifdef OPEN_SEARCH_AVX2
+                std::uint64_t keep=0;
+                const std::size_t vector_end=vector_filter ? row.size()/64*64 : 0;
+#endif
                 for (std::size_t j=0; j<row.size(); ++j) {
                     if constexpr (paged)
                         if ((j&63)==0 && stop.stop_requested()) return;
+#ifdef OPEN_SEARCH_AVX2
+                    if (j<vector_end) {
+                        if ((j&63)==0) keep=candidates64(row.data()+j,q.required_quads());
+                        if (!keep) { j|=63; continue; }
+                        j=(j&~std::size_t{63})+std::countr_zero(keep);
+                        keep&=keep-1;
+                    }
+#endif
                     auto r=row[j];
                     if (!q.candidate_block_entry(r.signature) || !q.candidate(r->mask)) continue;
-                    if (!q.matches_name(r->key(),r->directory,r->size(),r->name())) continue;
+                    if (!q.matches_name(r->key(),r->directory,r->size(),r->name(),scratch)) continue;
                     if (q.needs_path()) {
                         materialize(path,root,r,sep);
                         if (!q.matches_path(path,r->directory)) continue;
+                    }
+                    if constexpr (paged) {
+                        if (visible) {
+                            auto [it, added] = access.try_emplace(r->parent, false);
+                            if (added) {
+                                materialize(path,root,r->parent,sep);
+                                it->second = (*visible)(path);
+                            }
+                            if (!it->second) continue;
+                        }
                     }
                     if constexpr (paged) {
                         matches[i].bits[j/64] |= std::uint64_t{1} << (j%64);
@@ -597,7 +720,14 @@ struct Scan {
             static const std::size_t cpus = std::max(1u,std::thread::hardware_concurrency());
             parts = std::min({max_parts,cpus,state.names.size()/8192});
         }
-        parallel(parts,[&]{work<paged>(matches,stop);});
+        parallel(parts,[&]{
+#ifdef OPEN_SEARCH_AVX2
+            static const bool avx2=__builtin_cpu_supports("avx2");
+            if (avx2 && std::popcount(q.required_quads())>=3)
+                return work<paged,true>(matches,stop);
+#endif
+            work<paged>(matches,stop);
+        });
         if constexpr (paged) check_stop(stop);
         Id total=0;
         for (std::size_t i=0; i<parts; ++i) {
@@ -655,11 +785,17 @@ struct Engine::Impl {
     // A lost notification cannot be acknowledged by an idle journal poll
     // after a failed scan or a watcher reconnect.
     bool pending_rescan=false;
+    // While verifying a lost namespace event, rolling serves the live reader
+    // only. No durable transaction may claim coverage of the skipped range.
+    // A zero NTFS checkpoint already means "must rebuild" to all OSB readers.
+    bool auditing=false;
+    Id audit_epoch=0, request=0;
+    std::string audit_reason;
     Impl(const std::filesystem::path& db, std::unique_ptr<FileSystemBackend> fs) :
         backend(std::move(fs)), root(backend ? backend->root() : ""),
         sep(backend ? backend->separator() : '/') {
         const auto started=tick_us();
-        auto path=database_path(db,root);
+        auto path=backend ? backend->store_path(db) : database_path(db,root);
         auto ext=std::filesystem::path(std::u8string(path.begin(),path.end())).extension().u8string();
         for (auto& c:ext) if (c>='A' && c<='Z') c+=32;
         if (ext==u8".osb") binary=std::make_unique<BinaryStore>(path);
@@ -753,6 +889,8 @@ struct Engine::Impl {
                 fresh->validate();
                 u.scanned+=changes.counts.scanned;
                 u.direct=changes.counts.direct;
+                u.avoided_scan=changes.counts.avoided_scan;
+                if (changes.counts.full_scan) u.reason=changes.counts.reason;
                 u.added=fresh->names.size();
                 if (sqlite) {
                     plan.rows.clear();
@@ -773,10 +911,11 @@ struct Engine::Impl {
         last_commit={};
         return u;
     }
-    Update reconcile(bool force, std::span<const Change> events) {
+    Update reconcile(bool force, std::span<const Change> events, bool watching=false) {
         check(bool(backend), "Offline index");
         std::lock_guard serialize(writer);
         const auto& prev=read();
+        if (!watching && auditing) pending_rescan=true;
         bool poll=false;
         for (const auto& event:events) {
             if (event.kind==EventKind::overflow || event.kind==EventKind::rescan)
@@ -788,6 +927,8 @@ struct Engine::Impl {
         auto begun=tick_us();
         if (!prev.generation || batch.mode==SyncMode::rebuild || force) {
             auto result=rebuild(prev,std::move(batch));
+            auditing=false;
+            ++audit_epoch;
             pending_rescan=false;
             return result;
         }
@@ -797,21 +938,37 @@ struct Engine::Impl {
                 batch.events={{"",EventKind::rescan}};
                 batch.points.clear();
                 batch.reason="notification_rescan";
+                batch.avoided_scan.clear();
             }
             events=batch.events;
         } else if (pending_rescan || poll) {
             events={};
         }
         Plan plan(prev,*backend);
+        bool defer=false;
         if (!replay) plan.run(events.empty(),events);
-        else if (!events.empty()) plan.replay(batch);
-        plan.counts.mode=replay ? "replay" : (events.empty() ? "reconcile" : "incremental");
+        else if (!events.empty())
+            defer=!plan.replay(batch,watching && backend->supports_audit() && rolling.root_ref);
+        plan.counts.mode=defer ? "pending" : replay ? "replay" : (events.empty() ? "reconcile" : "incremental");
         plan.counts.journal_records=batch.journal_records;
-        const auto cp=batch.checkpoint;
+        const bool repair=defer || (watching && auditing);
+        const auto cp=repair ? Checkpoint{} : batch.checkpoint;
         auto scanned=tick_us();
-        if (!replay || cp!=rolling || !events.empty()) backend->verify(replay ? rolling : cp);
+        if (!replay || batch.checkpoint!=rolling || !events.empty()) backend->verify(replay ? rolling : cp);
+        if (defer) audit_reason=plan.counts.reason;
         if (!plan.rows.empty() || !plan.removed.empty() ||
             (prev.checkpoint!=cp && (!replay || !events.empty()))) {
+            commit(plan,cp,start,begun,scanned,events.size());
+        }
+        if (defer) ++request;
+        if (repair!=auditing) ++audit_epoch;
+        auditing=repair;
+        rolling=batch.checkpoint;
+        pending_rescan=false;
+        return plan.counts;
+    }
+    void commit(Plan& plan,Checkpoint cp,Id start,Id begun,Id scanned,Id event_count) {
+            const auto& prev=read();
             auto verified=tick_us();
             if (binary && binary->needs_compaction()) {
                 binary->replace(root,prev.generation,prev.names.size(),
@@ -832,13 +989,123 @@ struct Engine::Impl {
             auto end=tick_us();
             const auto io=binary ? binary->last_append() : bio::AppendTiming{};
             last_commit={gen,start,begun-start,scanned-begun,verified-scanned,committed-verified,
-                         end-committed,end,events.size(),plan.counts.scanned,plan.counts.added,
+                         end-committed,end,event_count,plan.counts.scanned,plan.counts.added,
                          plan.counts.modified,plan.counts.removed,plan.counts.direct,
                          io.prepare_us,io.write_us,io.flush_us,io.reused};
+    }
+
+    // No directory I/O or retained Record* under the read lock. A concurrent
+    // publication can at worst make us revisit a branch. Never publish rows
+    // from the background walk directly: a rename might have overtaken it.
+    bool equivalent(std::string_view rel,Id ref,const std::vector<Entry>& entries) const {
+        std::shared_lock guard(view);
+        const auto& state=read();
+        const auto* dir=&state.dirs.at(0);
+        while (!rel.empty()) {
+            auto end=rel.find(sep);
+            auto r=dir->children.find(rel.substr(0,end));
+            if (!r || !r->directory) return false;
+            dir=&state.dirs.at(r->id());
+            if (end==rel.npos) break;
+            rel.remove_prefix(end+1);
         }
-        rolling=cp;
-        pending_rescan=false;
-        return plan.counts;
+        if ((dir->self->parent && dir->self->ref!=ref) || dir->children.size()!=entries.size()) return false;
+        for (const auto& e:entries) {
+            auto r=dir->children.find(e.name);
+            if (!r || r->directory!=e.directory || r->ref!=e.ref ||
+                r->mtime!=e.mtime || r->size()!=e.size) return false;
+        }
+        return true;
+    }
+    Update audit(std::stop_token stop) {
+        Checkpoint first;
+        Id epoch, ticket;
+        std::string why;
+        {
+            std::lock_guard lock(writer);
+            if (!auditing) return {};
+            epoch=audit_epoch;
+            ticket=request;
+            first=rolling;
+            why=audit_reason;
+        }
+        const auto start=tick_us();
+        struct Directory {std::string path; Id ref;};
+        std::vector<Directory> todo{{"",first.root_ref}};
+        std::vector<Change> dirty;
+        std::vector<Entry> entries;
+        std::unordered_set<Id> visited;
+        while (!todo.empty()) {
+            check_stop(stop);
+            auto [path,ref]=std::move(todo.back());
+            todo.pop_back();
+            if (!visited.insert(ref).second) {
+                // A live directory can move across the frontier of the walk.
+                // Revalidate both ancestry and descendants from the root.
+                dirty.emplace_back(std::move(path),EventKind::rename_new);
+                continue;
+            }
+            entries.clear();
+            backend->audit_list(path,ref,[&](Entry e) {
+                check_stop(stop);
+                check(e.ref && !e.name.empty() && e.name!="." && e.name!=".." &&
+                      e.name.find_first_of("\\/:")==e.name.npos && e.name.find('\0')==e.name.npos,
+                      "Invalid volume audit entry");
+                if (e.directory) todo.push_back({path.empty()?e.name:path+sep+e.name,e.ref});
+                entries.emplace_back(std::move(e));
+            });
+            if (!equivalent(path,ref,entries))
+                dirty.emplace_back(std::move(path),EventKind::list_directory);
+        }
+        std::unique_lock lock(writer);
+        const auto begun=tick_us();
+        // Even the verification reads for dirty branches run without the
+        // writer. If publication raced the I/O, discard all borrowed pointers
+        // before using any of them. Retry just the repair, never the full walk.
+        struct Overtaken {};
+        Id retried=0;
+        std::optional<Plan> repair;
+        for (;;) {
+            if (!auditing || epoch!=audit_epoch) return {};
+            check_stop(stop);
+            backend->verify(first);
+            auto& attempt=repair.emplace(read(),*backend);
+            attempt.audit_root=first.root_ref;
+            attempt.audit_read=[&,gen=read().generation](const Plan::Work& work,const EntrySink& emit) {
+                check_stop(stop);
+                lock.unlock();
+                entries.clear();
+                backend->audit_list(work.rel,work.ref,[&](Entry e) {
+                    check_stop(stop);
+                    entries.emplace_back(std::move(e));
+                });
+                lock.lock();
+                if (epoch!=audit_epoch || gen!=read().generation) throw Overtaken{};
+                for (auto& e:entries) {check_stop(stop); emit(std::move(e));}
+            };
+            try {
+                if (!dirty.empty()) attempt.run(false,dirty);
+                break;
+            } catch (const Overtaken&) {
+                retried+=attempt.counts.scanned;
+                repair.reset();
+            }
+        }
+        auto& plan=*repair;
+        auto scanned=tick_us();
+        check_stop(stop);
+        backend->verify(first);
+        // Another lost event may have happened behind our traversal. Keep
+        // the recovery marker until a full pass covers the last such event.
+        const bool again=ticket!=request;
+        auto& result=plan.counts;
+        result.mode=again?"audit_repeat":"audit";
+        result.full_scan=true;
+        result.scanned+=visited.size()+retried;
+        result.reason=std::move(why);
+        commit(plan,again ? Checkpoint{} : rolling,start,begun,scanned,dirty.size());
+        if (!again) {auditing=false; ++audit_epoch;}
+        return result;
     }
 };
 
@@ -853,6 +1120,12 @@ std::unique_ptr<EventFeed> Engine::arm() const {
     return p->backend->arm();
 }
 Update Engine::sync(bool force) { return p->reconcile(force,{}); }
+Update Engine::watch_update(std::span<const Change> events) {return p->reconcile(false,events,true);}
+bool Engine::audit_pending() const {
+    std::lock_guard lock(p->writer);
+    return p->auditing;
+}
+Update Engine::audit(std::stop_token stop) {return p->audit(stop);}
 Update Engine::refresh(std::span<const Change> events) {
     if (events.empty()) return {};
     // Preserve explicit overflow/rescan requests even on a journal backend
@@ -876,7 +1149,8 @@ Result Engine::find(std::string_view expression, std::size_t limit) const {
     std::shared_lock lock(p->view);
     return Scan{p->read(),p->root,query,p->sep,limit}.run();
 }
-SearchSession Engine::search(std::string_view expression, std::stop_token stop) const {
+SearchSession Engine::search(std::string_view expression, std::stop_token stop,
+                             const DirectoryFilter& visible) const {
     check_stop(stop);
     Query query(expression,p->sep);
     auto lock=p->lock_query(stop);
@@ -884,12 +1158,14 @@ SearchSession Engine::search(std::string_view expression, std::stop_token stop) 
     auto data=std::make_shared<SearchSession::Data>();
     data->owner=p->identity;
     data->generation=state.generation;
-    if (expression.empty()) {
+    if (expression.empty() && !visible) {
         // The name index is already ordered. No scan or per-row session storage.
         data->total=state.names.size();
     } else {
         data->matches.resize(state.names.block_count());
-        data->total=Scan{state,p->root,query,p->sep,0}.collect<true>(data->matches,stop);
+        Scan scan{state,p->root,query,p->sep,0};
+        if (visible) scan.visible=&visible;
+        data->total=scan.collect<true>(data->matches,stop);
     }
     check_stop(stop);
     return SearchSession(std::move(data));

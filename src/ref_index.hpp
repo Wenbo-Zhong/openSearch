@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <vector>
 
 namespace opens {
 
@@ -79,8 +80,7 @@ public:
         (void)key;
 #endif
     }
-    // The restore worker already has the original FRN next to its parent
-    // ID. Avoid reading a record cache line being updated by another lane.
+    // The supplied key must be the record's complete immutable FRN.
     void insert(T* r,Id key) {
         if (!wide) {
             if (auto token=encode(r)) {

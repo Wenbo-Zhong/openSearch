@@ -15,10 +15,12 @@ class Frame : public wxFrame {
     wxPanel* blank;
     wxStaticText *heading, *message, *location, *status, *hint;
     wxButton *create, *browse, *clear;
+    wxButton* disks = nullptr;
     std::unique_ptr<Controller> jobs;
     Id ticket = 0;
     bool loaded = false;
     bool live = false;
+    bool all_disks = false;
     bool searching = false;
     long selectedRow = -1;
     wxString selectedPath;
@@ -32,6 +34,7 @@ class Frame : public wxFrame {
     void missing(std::size_t offset);
     void showMessage(const wxString& title, const wxString& detail);
     void updateControls(bool loading);
+    void updateLocation(const std::string& description);
     void updateHint();
     void key(wxKeyEvent& e);
     void copy(long index);

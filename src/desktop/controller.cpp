@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "controller.hpp"
 #include "watch.hpp"
+#ifdef _WIN32
+#include "service_client.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -71,24 +74,43 @@ struct Controller::Impl {
     }
 
     void run() {
+#ifdef _WIN32
+        std::unique_ptr<ServiceClient> service;
+        std::jthread listener;
+        std::optional<Clock::time_point> next_poll;
+        constexpr auto poll_interval = std::chrono::seconds(2);
+#endif
         for (;;) {
             Job job;
             std::stop_token token;
             Id request;
             {
                 std::unique_lock guard(mutex);
-                ready.wait(guard, [&] {
+                auto have_work = [&] {
                     return closing || pending.action != idle || notified || !offsets.empty();
-                });
+                };
+#ifdef _WIN32
+                if (next_poll) ready.wait_until(guard, *next_poll, have_work);
+                else
+#endif
+                    ready.wait(guard, have_work);
                 if (closing) break;
                 request = ticket;
                 token = stop.get_token();
                 if (pending.action != idle) {
                     job = std::move(pending);
                     pending = {};
+#ifdef _WIN32
+                } else if (next_poll && Clock::now() >= *next_poll) {
+                    job.action = poll;
+#endif
                 } else if (notified) {
                     notified = false;
+#ifdef _WIN32
+                    if (!watch && !(service && next_poll)) continue;
+#else
                     if (!watch) continue;
+#endif
                     job.action = poll;
                 } else {
                     job.action = fetch_page;
@@ -104,6 +126,63 @@ struct Controller::Impl {
                     watch.reset();
                     engine.reset();
                     watch_error.clear();
+#ifdef _WIN32
+                    listener = std::jthread{};
+                    service.reset();
+                    next_poll.reset();
+                    if (job.source.all_disks) service = std::make_unique<ServiceClient>();
+#else
+                    if (job.source.all_disks) throw std::runtime_error("Windows indexing service required");
+#endif
+                }
+#ifdef _WIN32
+                if (service) {
+                    // Subscribe independently so waiting for a change never blocks
+                    // page requests. A timed check also covers a missed notification.
+                    if (job.action == load) {
+                        reply.text = service->status(token);
+                        listener = std::jthread([this](std::stop_token stop) {
+                            try {
+                                ServiceClient notices;
+                                Id last = 0;
+                                while (!stop.stop_requested()) {
+                                    auto next = notices.wait_change(last,stop);
+                                    if (next == last) continue;
+                                    last = next;
+                                    std::lock_guard guard(mutex);
+                                    notified = true;
+                                    ready.notify_one();
+                                }
+                            } catch (const std::exception&) {
+                                // A disconnected listener leaves the timed check active.
+                            }
+                        });
+                        reply.kind = Reply::opened;
+                    } else if (job.action == query) {
+                        const auto& view = job.view;
+                        reply.result = service->search(job.expression, view.top, view.count,
+                                                       view.selected, reply.selected, reply.offset, token);
+                        reply.text = service->status(token);
+                        next_poll = Clock::now() + poll_interval;
+                    } else if (job.action == clear) {
+                        next_poll.reset();
+                        continue;
+                    } else if (job.action == poll) {
+                        if (!service->changed(token)) {
+                            next_poll = Clock::now() + poll_interval;
+                            continue;
+                        }
+                        next_poll.reset();
+                        reply.kind = Reply::changed;
+                    } else {
+                        if (!next_poll) continue;
+                        reply.kind = Reply::page;
+                        reply.offset = job.offset;
+                        reply.result = service->page(job.offset, page_size, token);
+                    }
+                } else
+#endif
+                if (job.action == load) {
                     auto& src = job.source;
                     auto candidate = std::make_unique<Engine>(src.database, src.root, src.backend);
                     if (!src.root.empty()) {
@@ -162,9 +241,15 @@ struct Controller::Impl {
                 continue;
             } catch (const StaleSearch&) {
                 session.reset();
+#ifdef _WIN32
+                next_poll.reset();
+#endif
                 reply.kind = Reply::changed;
             } catch (const std::exception& ex) {
                 session.reset();
+#ifdef _WIN32
+                next_poll.reset();
+#endif
                 reply.kind = Reply::error;
                 reply.text = ex.what();
             }

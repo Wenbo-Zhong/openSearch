@@ -109,6 +109,9 @@ void Results::reset() {
 
 void Results::setRoot(wxString root) {
     prefix = root;
+    wxListItem heading;
+    heading.SetText(prefix.empty() ? L"所在文件夹（完整路径）" : L"所在文件夹（相对路径）");
+    SetColumn(1, heading);
     const wxChar sep = root.StartsWith("/") ? '/' : '\\';
     if (!prefix.empty() && prefix.Last() != sep) prefix += sep;
 }
@@ -134,7 +137,10 @@ void Results::accept(const Reply& reply) {
         auto path = text(raw);
         auto name = path.AfterLast(sep);
         auto folder = path.Left(path.length() - name.length());
-        if (folder.StartsWith(prefix)) {
+        if (prefix.empty()) {
+            // Preserve the trailing separator for a drive root (C:\).
+            if (folder.length() > 3) folder.RemoveLast();
+        } else if (folder.StartsWith(prefix)) {
             folder = folder.Mid(prefix.length());
             if (folder.empty()) folder = ".";
             else folder.RemoveLast();

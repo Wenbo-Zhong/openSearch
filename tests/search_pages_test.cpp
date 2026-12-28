@@ -141,6 +141,15 @@ SearchSession run(const fs::path& path,const fs::path& root) {
     index.sync();
     expect<StaleSearch>([&]{index.page(empty,0,0);});
     assert(index.search("").total()==2*files+3);
+    // Every four-record lane, 64-entry boundary and the final partial block
+    // must survive candidate filtering. Two different parents share each name.
+    for (Id i=0;i<70;++i) {
+        auto name="item-"+std::to_string(100000+i)+(i%997==0 ? ".log" : ".txt");
+        assert(index.search(name).total()==2);
+        assert(index.find(name,2).paths.size()==2);
+    }
+    assert(index.search("item-124616.txt").total()==2);
+    assert(index.search("item-124617.txt").total()==0);
     for (const auto* term : {"","nothing","file:","folder:","资料","ext:log","item-12*.txt",
                              "size:>4GiB !ext:pdf","!path:alpha ext:txt"}) compare(index,term);
 #if OPENSEARCH_HAS_PCRE2
